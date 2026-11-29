@@ -18,13 +18,15 @@ import { ToastStore } from '../interface-adapters/stores/ToastStore.ts';
 export type BrowserApis = {
   readonly fetch: typeof fetch;
   readonly navigate: (url: string) => void;
+  // The page's path + query, e.g. `/orders?tab=open`.
+  readonly currentLocation: () => string;
 };
 
 export function buildContainer(browser: BrowserApis) {
   const monitoring = new ConsoleMonitoring();
   const http = new BffHttpClient(
     browser.fetch,
-    new BrowserSession(browser.navigate),
+    new BrowserSession(browser.navigate, browser.currentLocation),
     monitoring,
     new SystemClock()
   );

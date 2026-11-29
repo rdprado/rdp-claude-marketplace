@@ -3,9 +3,11 @@
 // the server, refresh with rotation, sign-out, and the CSRF check. The browser holds only a random
 // session id in an HttpOnly cookie: never a token, not even encrypted.
 // The identity provider is kr-identity (locally, the API's dev identity provider, which answers the same
-// way): `{authority}/authorize`, `/oauth/token`, `/oauth/revoke`. This BFF is a registered client: client id +
-// scope on every call, and in HML/PRD a client secret (form field `client_secret`), so only this BFF can
-// redeem a code or send the user's IP header.
+// way): `{authority}/authorize`, `/oauth/token`, `/oauth/revoke`, `/oauth/end-session`. This BFF is a
+// registered client: client id + scope on every call, and in HML/PRD a client secret (form field
+// `client_secret`), so only this BFF can redeem a code or send the user's IP header.
+// Sign-in comes back to where the user was (a safe path kept on the server); sign-out ends the provider's
+// login for this app too (end-session with the id_token as hint).
 // The session lives `sessionLifetimeMs` (Session:LifetimeHours, the developer's choice, shorter than the
 // refresh token's cap): it is the cookie's Max-Age, and on the server a timer drops the session at that same
 // moment (the BFF never sees the cookie expire) and revokes its refresh token. Within it, the identity provider decides about the session:
@@ -43,6 +45,9 @@ export type Session = {
   readonly accessToken: string;
   // null: the provider gave none, so the session ends when the access token expires.
   readonly refreshToken: string | null;
+  // The provider's latest id_token, only ever sent back to it as the sign-out's id_token_hint (null: it
+  // gave none, so sign-out can't end the provider's login).
+  readonly idToken: string | null;
   // When the access token expires, epoch milliseconds.
   readonly expiresAt: number;
   // The IP the provider last accepted for this session (null: the request had none).
@@ -62,7 +67,9 @@ export type SignInCallback = {
   readonly state: string | null;
 };
 
-export type SignInOutcome = 'signed-in' | 'failed';
+// `returnPath`: where the browser goes next, a path on this site (see safeReturnPath).
+export type SignInOutcome =
+  { readonly kind: 'signed-in'; readonly returnPath: string } | { readonly kind: 'failed' };
 
 export type CsrfCheck = {
   readonly method: string;
@@ -89,6 +96,9 @@ export type IdentityProviderClient = {
 export type AuthOptions = {
   readonly identityProvider: IdentityProviderClient;
   readonly redirectUri: string;
+  // Where the provider sends the browser after its end-session (IdentityProvider:PostLogoutRedirectUri),
+  // registered there exactly like redirectUri.
+  readonly postLogoutRedirectUri: string;
   // The header that carries the user's IP to the identity provider (IdentityProvider:ClientIpHeader). The
   // provider should trust it only from a confidential client, so only this BFF can set it.
   readonly clientIpHeader: string;
@@ -108,11 +118,17 @@ export type Schedule = (delayMs: number, run: () => void) => void;
 
 export type Auth = ReturnType<typeof createAuth>;
 
-type SignInAttempt = { readonly state: string; readonly codeVerifier: string; readonly startedAt: number };
+type SignInAttempt = {
+  readonly state: string;
+  readonly codeVerifier: string;
+  readonly startedAt: number;
+  readonly returnPath: string;
+};
 type FailureReason = 'expired' | 'invalid_state' | 'invalid_code' | 'idp_down';
 type TokenSet = {
   readonly accessToken: string;
   readonly refreshToken: string | null;
+  readonly idToken: string | null;
   readonly expiresInSeconds: number;
 };
 // `rejected` is the provider's `invalid_grant` (bad, expired, revoked or reused code/token).
@@ -128,6 +144,8 @@ type Renewal =
 const SESSION_COOKIE = 'bff_session';
 const SIGN_IN_COOKIE = 'bff_signin';
 const CALLBACK_PATH = '/auth/callback';
+// The BFF's own page after a sign-out the provider has nothing to end for.
+const SIGNED_OUT_PATH = '/signed-out';
 const SIGN_IN_MAX_AGE_SECONDS = 600;
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
@@ -142,7 +160,12 @@ const signInCookie: CookieOptions = {
 
 export function createAuth(options: AuthOptions) {
   const { redirectUri, now, logger } = options;
-  const idp = identityProvider(options.identityProvider, options.clientIpHeader, options.fetch);
+  const idp = identityProvider(
+    options.identityProvider,
+    options.clientIpHeader,
+    options.postLogoutRedirectUri,
+    options.fetch
+  );
   const sessions = options.sessions ?? new Map<string, Session>();
   // Keyed by the random id in the sign-in cookie: state + PKCE verifier never leave the server.
   const signIns = new Map<string, SignInAttempt>();
@@ -151,13 +174,15 @@ export function createAuth(options: AuthOptions) {
   // waits for it, then looks at the session again (that renewal may have been for another IP).
   const renewals = new Map<string, Promise<Renewal>>();
 
-  // Starts a sign-in and returns where to send the browser.
-  function startSignIn(cookies: CookieJar): string {
+  // Starts a sign-in and returns where to send the browser. `returnUrl`: where the user was (from the
+  // request, so untrusted): kept here on the server, never in a cookie or the state, as a safe path.
+  function startSignIn(cookies: CookieJar, returnUrl: string | null): string {
     forgetExpiredSignIns();
     const attempt = {
       state: randomBytes(16).toString('base64url'),
       codeVerifier: randomBytes(32).toString('base64url'),
-      startedAt: now().getTime()
+      startedAt: now().getTime(),
+      returnPath: safeReturnPath(returnUrl)
     };
     const id = newId();
     signIns.set(id, attempt);
@@ -191,17 +216,14 @@ export function createAuth(options: AuthOptions) {
     const sessionId = newId();
     const { tokens } = result;
     const endsAt = now().getTime() + options.sessionLifetimeMs;
-    sessions.set(
-      sessionId,
-      sessionFrom(tokens.accessToken, tokens.refreshToken, tokens.expiresInSeconds, clientIp, endsAt)
-    );
+    sessions.set(sessionId, sessionFrom(tokens, tokens.refreshToken, tokens.idToken, clientIp, endsAt));
     void expireWhenOver(sessionId);
     cookies.set(SESSION_COOKIE, sessionId, {
       ...sessionCookie,
       maxAge: Math.floor(options.sessionLifetimeMs / 1000)
     });
     logger.info('signin.ok', { userId: userIdOf(result.tokens.accessToken), traceId });
-    return 'signed-in';
+    return { kind: 'signed-in', returnPath: attempt.returnPath };
   }
 
   // The access token for this request, renewed with the rotating refresh token once it has expired, or at
@@ -299,9 +321,9 @@ export function createAuth(options: AuthOptions) {
 
     const { tokens } = result;
     const session = sessionFrom(
-      tokens.accessToken,
+      tokens,
       tokens.refreshToken ?? refreshToken, // none in the answer: the current one stays good (RFC 6749 §6)
-      tokens.expiresInSeconds,
+      tokens.idToken ?? stored.idToken, // none in the answer: the current one still names the sign-in
       clientIp ?? stored.loginIp, // accepted by the provider from this IP
       stored.endsAt // a refresh never extends the session
     );
@@ -312,14 +334,17 @@ export function createAuth(options: AuthOptions) {
 
   // Deletes the session and revokes the refresh token at the identity provider, so a copied cookie stops
   // working too. The user is signed out of this browser either way; a failed revoke only leaves the token
-  // to expire.
-  async function signOut(cookies: CookieJar, traceId: string): Promise<void> {
+  // to expire. Returns where the browser goes next: the provider's end-session with the id_token as hint,
+  // so the provider ends this app's login too (else the next sign-in skips the login page); kr keeps one
+  // login per app or SSO group, so other apps stay signed in. No session or no id_token: nothing the
+  // provider would end without asking the user, so the BFF's own page.
+  async function signOut(cookies: CookieJar, traceId: string): Promise<string> {
     const id = cookies.get(SESSION_COOKIE);
     const stored = id === undefined ? undefined : sessions.get(id);
     cookies.delete(SESSION_COOKIE, { path: sessionCookie.path });
     if (id === undefined || !stored) {
       logger.info('signout', { revoked: false, traceId });
-      return;
+      return SIGNED_OUT_PATH;
     }
 
     sessions.delete(id);
@@ -328,6 +353,7 @@ export function createAuth(options: AuthOptions) {
       logger.error('idp.unavailable', { during: 'signout', traceId });
     }
     logger.info('signout', { userId: userIdOf(stored.accessToken), revoked, traceId });
+    return stored.idToken === null ? SIGNED_OUT_PATH : idp.endSessionUrl(stored.idToken);
   }
 
   // Refuses mutating requests that don't come from the app's own origin: the session cookie goes with
@@ -342,7 +368,7 @@ export function createAuth(options: AuthOptions) {
 
   function failSignIn(reason: FailureReason, traceId: string): SignInOutcome {
     logger.warn('signin.failed', { reason, traceId });
-    return 'failed';
+    return { kind: 'failed' };
   }
 
   // Drops the session once its lifetime is over, else checks again when it should be.
@@ -375,16 +401,17 @@ export function createAuth(options: AuthOptions) {
   }
 
   function sessionFrom(
-    accessToken: string,
+    tokens: TokenSet,
     refreshToken: string | null,
-    expiresInSeconds: number,
+    idToken: string | null,
     loginIp: string | null,
     endsAt: number
   ): Session {
     return {
-      accessToken,
+      accessToken: tokens.accessToken,
       refreshToken,
-      expiresAt: now().getTime() + expiresInSeconds * 1000,
+      idToken,
+      expiresAt: now().getTime() + tokens.expiresInSeconds * 1000,
       loginIp,
       endsAt
     };
@@ -412,6 +439,14 @@ export function runLater(delayMs: number, run: () => void): void {
 // S256 (RFC 7636): BASE64URL(SHA256(verifier)).
 export function pkceChallenge(verifier: string): string {
   return createHash('sha256').update(verifier, 'ascii').digest('base64url');
+}
+
+// A path on this site, or "/": one leading "/" not followed by another ("//host" is another origin), no
+// backslash (browsers read it as "/"), and only printable ASCII: no spaces or control characters, and
+// nothing a Location header would refuse.
+export function safeReturnPath(candidate: string | null): string {
+  if (!candidate?.startsWith('/') || candidate.startsWith('//')) return '/';
+  return /^[!-~]+$/.test(candidate) && !candidate.includes('\\') ? candidate : '/';
 }
 
 // The user id (`sub`) of an access token, for log lines only. Not verified here: the API verifies the
@@ -443,8 +478,14 @@ function isSameOrigin(request: CsrfCheck): boolean {
   return request.secFetchSite === 'same-origin';
 }
 
-// The identity provider's endpoints (kr-identity): `{authority}/authorize`, `/oauth/token`, `/oauth/revoke`.
-function identityProvider(client: IdentityProviderClient, clientIpHeader: string, fetch: Fetch) {
+// The identity provider's endpoints (kr-identity): `{authority}/authorize`, `/oauth/token`, `/oauth/revoke`,
+// `/oauth/end-session`.
+function identityProvider(
+  client: IdentityProviderClient,
+  clientIpHeader: string,
+  postLogoutRedirectUri: string,
+  fetch: Fetch
+) {
   const { authority, clientId, scope, clientSecret } = client;
 
   // Both name the client; a confidential one adds its secret (kr-identity reads it from the form).
@@ -531,16 +572,34 @@ function identityProvider(client: IdentityProviderClient, clientIpHeader: string
         token_type_hint: 'refresh_token'
       });
       return response?.ok === true;
+    },
+    // OIDC RP-Initiated Logout 1.0: the browser goes there. The id_token_hint proves this client asked, so
+    // the provider ends this app's login without a "Sign out?" page; without it the provider must ask.
+    // In the browser's URL by the spec (front channel); an id_token is no credential for any API.
+    endSessionUrl(idToken: string): string {
+      const query = new URLSearchParams({
+        client_id: clientId,
+        id_token_hint: idToken,
+        post_logout_redirect_uri: postLogoutRedirectUri
+      });
+      return `${authority}/oauth/end-session?${query}`;
     }
   };
 }
 
 // A token answer without the expected fields counts as the provider failing. The refresh token is optional:
-// a provider may give none (no refresh) or keep the current one on a refresh.
+// a provider may give none (no refresh) or keep the current one on a refresh. So is the id_token (only with
+// `openid` in the scope).
 function parseTokens(json: unknown): TokenSet | null {
   if (!isObject(json)) return null;
-  const { access_token, refresh_token, expires_in } = json;
+  const { access_token, refresh_token, id_token, expires_in } = json;
   if (typeof access_token !== 'string' || typeof expires_in !== 'number') return null;
   if (refresh_token !== undefined && typeof refresh_token !== 'string') return null;
-  return { accessToken: access_token, refreshToken: refresh_token || null, expiresInSeconds: expires_in };
+  if (id_token !== undefined && typeof id_token !== 'string') return null;
+  return {
+    accessToken: access_token,
+    refreshToken: refresh_token || null,
+    idToken: id_token || null,
+    expiresInSeconds: expires_in
+  };
 }

@@ -1,6 +1,14 @@
 // Example code (RDP orders example): a placeholder. Change it or delete it to fit your project.
 import { describe, expect, it } from 'vitest';
-import { createAuth, pkceChallenge, userIdOf, type CsrfCheck, type Fetch, type Session } from '#bff/auth.ts';
+import {
+  createAuth,
+  pkceChallenge,
+  safeReturnPath,
+  userIdOf,
+  type CsrfCheck,
+  type Fetch,
+  type Session
+} from '#bff/auth.ts';
 import {
   accessTokenFor,
   fakeCookieJar,
@@ -12,10 +20,13 @@ import {
 
 const IDP = 'https://idp.example';
 const REDIRECT_URI = 'https://app.example/auth/callback';
+const POST_LOGOUT_URI = 'https://app.example/signed-out';
 const NOW = new Date('2026-10-28T12:00:00Z');
 const ACCESS = accessTokenFor('user-1');
 const OLD_ACCESS = accessTokenFor('user-1', 'old');
 const NEW_ACCESS = accessTokenFor('user-1', 'new');
+const ID_TOKEN = accessTokenFor('user-1', 'id-1');
+const NEW_ID_TOKEN = accessTokenFor('user-1', 'id-2');
 const BASE64URL_ID = /^[A-Za-z0-9_-]{43}$/;
 const IP_HEADER = 'X-End-User-IP';
 const CLIENT_ID = 'orders-web';
@@ -46,16 +57,18 @@ function fakeIdentityProvider(answer: (call: IdpCall) => Promise<Response>) {
   return { fetch, calls };
 }
 
-const tokens = (accessToken: string, refreshToken: string) => () =>
+// Like kr-identity with `openid` in the scope: a token answer carries an id_token.
+const tokens = (accessToken: string, refreshToken: string, idToken?: string) => () =>
   Promise.resolve(
     Response.json({
       access_token: accessToken,
       refresh_token: refreshToken,
+      id_token: idToken,
       expires_in: 300
     })
   );
-const issued = tokens(ACCESS, 'refresh-1');
-const rotates = tokens(NEW_ACCESS, 'refresh-2');
+const issued = tokens(ACCESS, 'refresh-1', ID_TOKEN);
+const rotates = tokens(NEW_ACCESS, 'refresh-2', NEW_ID_TOKEN);
 const rejects = () => Promise.resolve(Response.json({ error: 'invalid_grant' }, { status: 400 }));
 const down = () => Promise.reject(new TypeError('fetch failed'));
 
@@ -81,6 +94,7 @@ function setup(
   const auth = createAuth({
     identityProvider: { authority: IDP, clientId: CLIENT_ID, scope: SCOPE, clientSecret },
     redirectUri: REDIRECT_URI,
+    postLogoutRedirectUri: POST_LOGOUT_URI,
     clientIpHeader: IP_HEADER,
     sessionLifetimeMs: LIFETIME_MS,
     fetch: identityProvider.fetch,
@@ -93,18 +107,27 @@ function setup(
 }
 
 // Starts a sign-in and returns the state the provider would echo back.
-function startSignIn(auth: ReturnType<typeof setup>['auth'], cookies: FakeCookieJar): string {
-  return new URL(auth.startSignIn(cookies)).searchParams.get('state') ?? '';
+function startSignIn(
+  auth: ReturnType<typeof setup>['auth'],
+  cookies: FakeCookieJar,
+  returnUrl: string | null = null
+): string {
+  return new URL(auth.startSignIn(cookies, returnUrl)).searchParams.get('state') ?? '';
 }
 
 // One stored session, `session-1` from LOGIN_IP, whose access token expires `msLeft` after NOW.
-function sessionExpiringIn(msLeft: number, refreshToken: string | null = 'refresh-1'): Map<string, Session> {
+function sessionExpiringIn(
+  msLeft: number,
+  refreshToken: string | null = 'refresh-1',
+  idToken: string | null = ID_TOKEN
+): Map<string, Session> {
   return new Map([
     [
       'session-1',
       {
         accessToken: OLD_ACCESS,
         refreshToken,
+        idToken,
         expiresAt: NOW.getTime() + msLeft,
         loginIp: LOGIN_IP,
         endsAt: NOW.getTime() + LIFETIME_MS
@@ -122,7 +145,7 @@ describe('auth sign-in', () => {
     const cookies = fakeCookieJar();
 
     // Act
-    const location = new URL(auth.startSignIn(cookies));
+    const location = new URL(auth.startSignIn(cookies, null));
 
     // Assert
     expect(location.origin + location.pathname).toBe(`${IDP}/authorize`);
@@ -149,7 +172,7 @@ describe('auth sign-in', () => {
     // Arrange
     const { auth, identityProvider } = setup(issued);
     const cookies = fakeCookieJar();
-    const location = new URL(auth.startSignIn(cookies));
+    const location = new URL(auth.startSignIn(cookies, null));
 
     // Act
     await auth.completeSignIn(
@@ -183,12 +206,13 @@ describe('auth sign-in', () => {
     const outcome = await auth.completeSignIn(cookies, { code: 'good-code', state }, LOGIN_IP, 'trace-1');
 
     // Assert
-    expect(outcome).toBe('signed-in');
+    expect(outcome).toEqual({ kind: 'signed-in', returnPath: '/' });
     const id = cookies.get('bff_session') ?? '';
     expect(id).toMatch(BASE64URL_ID);
     expect(sessions.get(id)).toEqual({
       accessToken: ACCESS,
       refreshToken: 'refresh-1',
+      idToken: ID_TOKEN,
       expiresAt: NOW.getTime() + 300_000,
       loginIp: LOGIN_IP,
       endsAt: NOW.getTime() + LIFETIME_MS
@@ -203,8 +227,38 @@ describe('auth sign-in', () => {
     const cookieValues = [...cookies.values.values()].join(' ');
     expect(cookieValues).not.toContain(ACCESS);
     expect(cookieValues).not.toContain('refresh-1');
+    expect(cookieValues).not.toContain(ID_TOKEN);
     expect(cookies.get('bff_signin')).toBeUndefined();
     expect(logger.find('signin.ok')?.fields).toEqual({ userId: 'user-1', traceId: 'trace-1' });
+    expect(logger.serialized()).not.toContain(ID_TOKEN);
+  });
+
+  it('comes back to the return path it kept on the server, not in a cookie or the state', async () => {
+    // Arrange
+    const { auth } = setup(issued);
+    const cookies = fakeCookieJar();
+    const state = startSignIn(auth, cookies, '/orders/42?tab=fills');
+
+    // Act
+    const outcome = await auth.completeSignIn(cookies, { code: 'good-code', state }, LOGIN_IP, 'trace-1');
+
+    // Assert
+    expect(outcome).toEqual({ kind: 'signed-in', returnPath: '/orders/42?tab=fills' });
+    expect(state).not.toContain('orders');
+    expect([...cookies.values.values()].join(' ')).not.toContain('orders');
+  });
+
+  it('comes back to / when the return url is not a path on this site', async () => {
+    // Arrange
+    const { auth } = setup(issued);
+    const cookies = fakeCookieJar();
+    const state = startSignIn(auth, cookies, '//evil.example/orders');
+
+    // Act
+    const outcome = await auth.completeSignIn(cookies, { code: 'good-code', state }, LOGIN_IP, 'trace-1');
+
+    // Assert
+    expect(outcome).toEqual({ kind: 'signed-in', returnPath: '/' });
   });
 
   it('stores nothing, sets no session cookie and logs invalid_code when the provider rejects the code', async () => {
@@ -217,7 +271,7 @@ describe('auth sign-in', () => {
     const outcome = await auth.completeSignIn(cookies, { code: 'bad-code', state }, LOGIN_IP, 'trace-1');
 
     // Assert
-    expect(outcome).toBe('failed');
+    expect(outcome).toEqual({ kind: 'failed' });
     expect(cookies.get('bff_session')).toBeUndefined();
     expect(sessions.size).toBe(0);
     expect(logger.find('signin.failed')).toEqual({
@@ -242,7 +296,7 @@ describe('auth sign-in', () => {
     const outcome = await auth.completeSignIn(cookies, callback, LOGIN_IP, 'trace-1');
 
     // Assert
-    expect(outcome).toBe('failed');
+    expect(outcome).toEqual({ kind: 'failed' });
     expect(identityProvider.calls).toEqual([]);
     expect(logger.find('signin.failed')?.fields.reason).toBe(reason);
   });
@@ -264,7 +318,7 @@ describe('auth sign-in', () => {
     );
 
     // Assert
-    expect(outcome).toBe('failed');
+    expect(outcome).toEqual({ kind: 'failed' });
     expect(identityProvider.calls).toEqual([]);
     expect(logger.find('signin.failed')?.fields.reason).toBe('expired');
   });
@@ -280,7 +334,7 @@ describe('auth sign-in', () => {
     const outcome = await auth.completeSignIn(cookies, { code: 'good-code', state }, LOGIN_IP, 'trace-1');
 
     // Assert
-    expect(outcome).toBe('failed');
+    expect(outcome).toEqual({ kind: 'failed' });
     expect(logger.find('signin.failed')?.fields.reason).toBe('expired');
   });
 
@@ -296,7 +350,7 @@ describe('auth sign-in', () => {
     const outcome = await auth.completeSignIn(replay, { code: 'good-code', state }, LOGIN_IP, 't-2');
 
     // Assert
-    expect(outcome).toBe('failed');
+    expect(outcome).toEqual({ kind: 'failed' });
     expect(logger.find('signin.failed')?.fields).toEqual({ reason: 'expired', traceId: 't-2' });
   });
 
@@ -310,7 +364,7 @@ describe('auth sign-in', () => {
     const outcome = await auth.completeSignIn(cookies, { code: 'good-code', state }, LOGIN_IP, 'trace-1');
 
     // Assert
-    expect(outcome).toBe('failed');
+    expect(outcome).toEqual({ kind: 'failed' });
     expect(logger.find('idp.unavailable')).toEqual({
       level: 'error',
       event: 'idp.unavailable',
@@ -348,6 +402,7 @@ describe('auth session', () => {
     expect(sessions.get('session-1')).toEqual({
       accessToken: NEW_ACCESS,
       refreshToken: 'refresh-2',
+      idToken: NEW_ID_TOKEN,
       expiresAt: NOW.getTime() + 300_000,
       loginIp: LOGIN_IP,
       endsAt: NOW.getTime() + LIFETIME_MS
@@ -360,6 +415,17 @@ describe('auth session', () => {
       event: 'refresh.ok',
       fields: { userId: 'user-1', traceId: 'trace-1' }
     });
+  });
+
+  it('keeps the current id_token when the renewal answer has none', async () => {
+    // Arrange
+    const { auth, sessions } = setup(tokens(NEW_ACCESS, 'refresh-2'), sessionExpiringIn(0));
+
+    // Act
+    await auth.currentSession(signedIn(), LOGIN_IP, 'trace-1');
+
+    // Assert
+    expect(sessions.get('session-1')?.idToken).toBe(ID_TOKEN);
   });
 
   it('deletes the session, clears the cookie and reports no session when the renewal is rejected', async () => {
@@ -460,6 +526,12 @@ describe('auth session', () => {
       '200 with a number refresh_token',
       200,
       { access_token: NEW_ACCESS, refresh_token: 7, expires_in: 300 },
+      'unavailable'
+    ],
+    [
+      '200 with a number id_token',
+      200,
+      { access_token: NEW_ACCESS, refresh_token: 'refresh-2', id_token: 7, expires_in: 300 },
       'unavailable'
     ],
     [
@@ -768,9 +840,10 @@ describe('auth sign-out', () => {
     const cookies = signedIn();
 
     // Act
-    await auth.signOut(cookies, 'trace-1');
+    const next = await auth.signOut(cookies, 'trace-1');
 
     // Assert
+    expect(next).toMatch(/^https:\/\/idp\.example\/oauth\/end-session\?/);
     expect(identityProvider.calls[0]?.path).toBe('/oauth/revoke');
     expect(identityProvider.calls[0]?.form.get('token_type_hint')).toBe('refresh_token');
     expect(identityProvider.calls[0]?.form.get('token')).toBe('refresh-1');
@@ -779,6 +852,43 @@ describe('auth sign-out', () => {
     expect(await auth.currentSession(signedIn(), LOGIN_IP, 'trace-2')).toEqual({ kind: 'none' });
     expect(logger.find('signout')?.fields).toEqual({ userId: 'user-1', revoked: true, traceId: 'trace-1' });
     expect(logger.serialized()).not.toContain('refresh-1');
+    expect(logger.serialized()).not.toContain(ID_TOKEN);
+  });
+
+  it("sends the browser to the provider's end-session with the client id, the id_token and the post-logout uri", async () => {
+    // Arrange
+    const { auth } = setup(() => Promise.resolve(new Response(null)), sessionExpiringIn(60_000));
+
+    // Act
+    const next = await auth.signOut(signedIn(), 'trace-1');
+
+    // Assert
+    const url = new URL(next);
+    expect(url.origin + url.pathname).toBe(`${IDP}/oauth/end-session`);
+    expect([...url.searchParams.keys()].sort()).toEqual([
+      'client_id',
+      'id_token_hint',
+      'post_logout_redirect_uri'
+    ]);
+    expect(url.searchParams.get('client_id')).toBe(CLIENT_ID);
+    expect(url.searchParams.get('id_token_hint')).toBe(ID_TOKEN);
+    expect(url.searchParams.get('post_logout_redirect_uri')).toBe(POST_LOGOUT_URI);
+    expect(next).toContain('post_logout_redirect_uri=https%3A%2F%2Fapp.example%2Fsigned-out');
+  });
+
+  it('revokes and sends the browser to the local /signed-out when the session has no id_token', async () => {
+    // Arrange
+    const { auth, identityProvider } = setup(
+      () => Promise.resolve(new Response(null)),
+      sessionExpiringIn(60_000, 'refresh-1', null)
+    );
+
+    // Act
+    const next = await auth.signOut(signedIn(), 'trace-1');
+
+    // Assert
+    expect(next).toBe('/signed-out');
+    expect(identityProvider.calls.map((call) => call.path)).toEqual(['/oauth/revoke']);
   });
 
   it.each([
@@ -790,23 +900,25 @@ describe('auth sign-out', () => {
     const cookies = signedIn();
 
     // Act
-    await auth.signOut(cookies, 'trace-1');
+    const next = await auth.signOut(cookies, 'trace-1');
 
     // Assert
+    expect(new URL(next).pathname).toBe('/oauth/end-session');
     expect(sessions.has('session-1')).toBe(false);
     expect(cookies.get('bff_session')).toBeUndefined();
     expect(logger.find('signout')?.fields.revoked).toBe(false);
     expect(logger.find('idp.unavailable')?.fields).toEqual({ during: 'signout', traceId: 'trace-1' });
   });
 
-  it('does not call the provider when there is no session', async () => {
+  it('does not call the provider and sends the browser to the local /signed-out when there is no session', async () => {
     // Arrange
     const { auth, identityProvider, logger } = setup(rotates);
 
     // Act
-    await auth.signOut(fakeCookieJar({ bff_session: 'garbage' }), 'trace-1');
+    const next = await auth.signOut(fakeCookieJar({ bff_session: 'garbage' }), 'trace-1');
 
     // Assert
+    expect(next).toBe('/signed-out');
     expect(identityProvider.calls).toEqual([]);
     expect(logger.find('signout')?.fields).toEqual({ revoked: false, traceId: 'trace-1' });
   });
@@ -889,4 +1001,30 @@ describe('userIdOf', () => {
       expect(userIdOf(token)).toBeNull();
     }
   );
+});
+
+describe('safeReturnPath', () => {
+  it.each([['/'], ['/orders'], ['/orders/42?tab=fills&x=%20y'], ['/a/b#c'], ['/~!$&()*+,;=:@']])(
+    'keeps the path on this site %s',
+    (path) => {
+      // Act / Assert
+      expect(safeReturnPath(path)).toBe(path);
+    }
+  );
+
+  it.each([
+    ['null', null],
+    ['empty', ''],
+    ['another origin, protocol-relative', '//evil.com'],
+    ['a backslash browsers read as a slash', '/\\evil.com'],
+    ['an absolute URL', 'https://x'],
+    ['a relative path', 'orders'],
+    ['a space', '/a b'],
+    ['a control character', '/a\tb'],
+    ['a DEL character', '/a\u007fb'],
+    ['non-ASCII', '/pedidos/ação']
+  ])('gives / for %s', (_, candidate) => {
+    // Act / Assert
+    expect(safeReturnPath(candidate)).toBe('/');
+  });
 });

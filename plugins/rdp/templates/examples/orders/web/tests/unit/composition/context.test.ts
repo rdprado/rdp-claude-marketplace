@@ -17,7 +17,7 @@ describe('container context', () => {
 
   it('gives the screens the container the root layout set', () => {
     // Arrange
-    const container = buildContainer({ fetch, navigate: () => {} });
+    const container = buildContainer({ fetch, navigate: () => {}, currentLocation: () => '/' });
     setContainer(container);
 
     // Act / Assert

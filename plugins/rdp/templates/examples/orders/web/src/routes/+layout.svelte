@@ -10,7 +10,8 @@
   const { children }: { children: Snippet } = $props();
   const container = buildContainer({
     fetch: (input, init) => fetch(input, init),
-    navigate: (url) => window.location.assign(url)
+    navigate: (url) => window.location.assign(url),
+    currentLocation: () => window.location.pathname + window.location.search
   });
   setContainer(container);
   const t = (key: string) => container.translator.translate(key);

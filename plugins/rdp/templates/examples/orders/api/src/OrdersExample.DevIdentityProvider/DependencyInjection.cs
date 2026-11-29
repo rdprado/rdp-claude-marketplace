@@ -20,6 +20,7 @@ public static class DependencyInjection
         services.AddSingleton<DevAuthorizationCodes>();
         services.AddSingleton<DevRefreshTokens>();
         services.AddSingleton<DevAccessTokenIssuer>();
+        services.AddSingleton<DevIdTokens>();
         services.AddControllers().AddApplicationPart(typeof(DevIdentityProviderController).Assembly);
 
         services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme)
