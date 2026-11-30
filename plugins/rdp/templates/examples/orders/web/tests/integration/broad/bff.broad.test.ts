@@ -23,8 +23,8 @@ const USER_ID = '6f1c1d5e-2b7a-4c3e-9f4e-0d6a2b9c8e11';
 const START = new Date('2026-10-28T12:00:00Z');
 
 // ---------- Fake identity provider: codes, rotating refresh tokens, reuse revokes the sign-in ----------
-// Like kr-identity with `openid` in the scope: each token answer has an id_token, and end-session ends the
-// sign-in only for this client with a known id_token as hint.
+// Like kr-identity with `openid` in the scope: each token answer has an id_token, and end-session checks
+// the hint (this client, a known id_token) and redirects.
 
 const issuedTokens: string[] = [];
 const idTokens = new Set<string>();
@@ -373,11 +373,13 @@ describe('BFF entry', () => {
     expect(browser.jar.has('bff_session')).toBe(true);
   });
 
-  it('signs out: revokes the refresh token and clears the session cookie; a copy of the cookie stops working', async () => {
+  // The BFF never revokes: the provider's end-session revokes the sign-in's refresh tokens.
+  it('signs out: clears the session cookie without revoking; a copy of the cookie stops working', async () => {
     // Arrange
     const browser = await signedInBrowser();
     const copy = new Browser();
     browser.jar.forEach((value, name) => copy.jar.set(name, value));
+    const revokesBefore = revokeCalls.length;
     clearLogs();
 
     // Act
@@ -387,8 +389,9 @@ describe('BFF entry', () => {
     // Assert
     expect(sent.response.status).toBe(303);
     expect(browser.jar.has('bff_session')).toBe(false);
-    expect(revokeCalls.at(-1)).toMatch(/^refresh-\d+-opaque$/);
-    expect(logged('signout')).toEqual([expect.objectContaining({ revoked: true, userId: USER_ID })]);
+    expect(revokeCalls.length).toBe(revokesBefore);
+    expect(logged('signout')).toEqual([expect.objectContaining({ userId: USER_ID })]);
+    expect(logged('signout')[0]).not.toHaveProperty('revoked');
     expect(copied.response.status).toBe(401);
   });
 

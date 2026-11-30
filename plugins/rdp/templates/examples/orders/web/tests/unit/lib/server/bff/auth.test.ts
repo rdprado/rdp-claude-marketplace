@@ -732,9 +732,6 @@ describe('auth session without a refresh token: no one to ask', () => {
 });
 
 describe('auth session lifetime', () => {
-  // The expiry's revoke runs after the timer returns: let its promises finish.
-  const settled = () => new Promise((resolve) => setImmediate(resolve));
-
   async function signIn(started: ReturnType<typeof setup>): Promise<FakeCookieJar> {
     const cookies = fakeCookieJar();
     const state = startSignIn(started.auth, cookies);
@@ -742,7 +739,8 @@ describe('auth session lifetime', () => {
     return cookies;
   }
 
-  it('at the end of its lifetime the session is gone, with no request, and its refresh token revoked', async () => {
+  // The identity provider revokes the sign-in's refresh tokens itself, so the BFF never calls it here.
+  it('at the end of its lifetime the session is gone, with no request, and the provider is not called', async () => {
     // Arrange
     const started = setup(issued);
     const cookies = await signIn(started);
@@ -750,37 +748,11 @@ describe('auth session lifetime', () => {
 
     // Act
     started.scheduler.runDue(LIFETIME_MS);
-    await settled();
 
     // Assert
     expect(started.sessions.has(id)).toBe(false);
-    expect(started.identityProvider.calls.map((call) => call.path)).toEqual([
-      '/oauth/token',
-      '/oauth/revoke'
-    ]);
-    expect(started.identityProvider.calls[1]?.form.get('token')).toBe('refresh-1');
-    expect(started.logger.find('session.expired')?.fields).toEqual({
-      reason: 'lifetime',
-      userId: 'user-1',
-      revoked: true
-    });
-  });
-
-  it('a failed revoke at the end is logged, and the session is gone anyway', async () => {
-    // Arrange
-    let calls = 0;
-    const started = setup(() => (calls++ === 0 ? issued() : down()));
-    const cookies = await signIn(started);
-    const id = cookies.get('bff_session') ?? '';
-
-    // Act
-    started.scheduler.runDue(LIFETIME_MS);
-    await settled();
-
-    // Assert
-    expect(started.sessions.has(id)).toBe(false);
-    expect(started.logger.find('idp.unavailable')?.fields).toEqual({ during: 'expiry' });
-    expect(started.logger.find('session.expired')?.fields).toMatchObject({ revoked: false });
+    expect(started.identityProvider.calls.map((call) => call.path)).toEqual(['/oauth/token']);
+    expect(started.logger.find('session.expired')?.fields).toEqual({ reason: 'lifetime', userId: 'user-1' });
   });
 
   it('a timer that fires early leaves the session and checks again for the time left', async () => {
@@ -808,12 +780,11 @@ describe('auth session lifetime', () => {
 
     // Assert
     expect(lookup).toEqual({ kind: 'none' });
-    expect(started.identityProvider.calls.map((call) => call.path)).toEqual(['/oauth/revoke']);
+    expect(started.identityProvider.calls).toEqual([]);
     expect(cookies.get('bff_session')).toBeUndefined();
     expect(started.logger.find('session.expired')?.fields).toEqual({
       reason: 'lifetime',
       userId: 'user-1',
-      revoked: true,
       traceId: 'trace-1'
     });
   });
@@ -831,7 +802,8 @@ describe('auth session lifetime', () => {
 });
 
 describe('auth sign-out', () => {
-  it('revokes the refresh token, deletes the session and clears the cookie, so a copied cookie stops working', async () => {
+  // The BFF never revokes: the provider's end-session revokes the sign-in's refresh tokens.
+  it('deletes the session and clears the cookie without calling the provider, so a copied cookie stops working', async () => {
     // Arrange
     const { auth, identityProvider, logger, sessions } = setup(
       () => Promise.resolve(new Response(null)),
@@ -840,17 +812,15 @@ describe('auth sign-out', () => {
     const cookies = signedIn();
 
     // Act
-    const next = await auth.signOut(cookies, 'trace-1');
+    const next = auth.signOut(cookies, 'trace-1');
 
     // Assert
     expect(next).toMatch(/^https:\/\/idp\.example\/oauth\/end-session\?/);
-    expect(identityProvider.calls[0]?.path).toBe('/oauth/revoke');
-    expect(identityProvider.calls[0]?.form.get('token_type_hint')).toBe('refresh_token');
-    expect(identityProvider.calls[0]?.form.get('token')).toBe('refresh-1');
+    expect(identityProvider.calls).toEqual([]);
     expect(sessions.has('session-1')).toBe(false);
     expect(cookies.get('bff_session')).toBeUndefined();
     expect(await auth.currentSession(signedIn(), LOGIN_IP, 'trace-2')).toEqual({ kind: 'none' });
-    expect(logger.find('signout')?.fields).toEqual({ userId: 'user-1', revoked: true, traceId: 'trace-1' });
+    expect(logger.find('signout')?.fields).toEqual({ userId: 'user-1', traceId: 'trace-1' });
     expect(logger.serialized()).not.toContain('refresh-1');
     expect(logger.serialized()).not.toContain(ID_TOKEN);
   });
@@ -860,7 +830,7 @@ describe('auth sign-out', () => {
     const { auth } = setup(() => Promise.resolve(new Response(null)), sessionExpiringIn(60_000));
 
     // Act
-    const next = await auth.signOut(signedIn(), 'trace-1');
+    const next = auth.signOut(signedIn(), 'trace-1');
 
     // Assert
     const url = new URL(next);
@@ -876,7 +846,7 @@ describe('auth sign-out', () => {
     expect(next).toContain('post_logout_redirect_uri=https%3A%2F%2Fapp.example%2Fsigned-out');
   });
 
-  it('revokes and sends the browser to the local /signed-out when the session has no id_token', async () => {
+  it('sends the browser to the local /signed-out when the session has no id_token', async () => {
     // Arrange
     const { auth, identityProvider } = setup(
       () => Promise.resolve(new Response(null)),
@@ -884,30 +854,11 @@ describe('auth sign-out', () => {
     );
 
     // Act
-    const next = await auth.signOut(signedIn(), 'trace-1');
+    const next = auth.signOut(signedIn(), 'trace-1');
 
     // Assert
     expect(next).toBe('/signed-out');
-    expect(identityProvider.calls.map((call) => call.path)).toEqual(['/oauth/revoke']);
-  });
-
-  it.each([
-    ['cannot be reached', down],
-    ['answers 503', () => Promise.resolve(new Response(null, { status: 503 }))]
-  ])('still signs out and logs revoked false when the provider %s', async (_, answer) => {
-    // Arrange
-    const { auth, logger, sessions } = setup(answer, sessionExpiringIn(60_000));
-    const cookies = signedIn();
-
-    // Act
-    const next = await auth.signOut(cookies, 'trace-1');
-
-    // Assert
-    expect(new URL(next).pathname).toBe('/oauth/end-session');
-    expect(sessions.has('session-1')).toBe(false);
-    expect(cookies.get('bff_session')).toBeUndefined();
-    expect(logger.find('signout')?.fields.revoked).toBe(false);
-    expect(logger.find('idp.unavailable')?.fields).toEqual({ during: 'signout', traceId: 'trace-1' });
+    expect(identityProvider.calls).toEqual([]);
   });
 
   it('does not call the provider and sends the browser to the local /signed-out when there is no session', async () => {
@@ -915,12 +866,12 @@ describe('auth sign-out', () => {
     const { auth, identityProvider, logger } = setup(rotates);
 
     // Act
-    const next = await auth.signOut(fakeCookieJar({ bff_session: 'garbage' }), 'trace-1');
+    const next = auth.signOut(fakeCookieJar({ bff_session: 'garbage' }), 'trace-1');
 
     // Assert
     expect(next).toBe('/signed-out');
     expect(identityProvider.calls).toEqual([]);
-    expect(logger.find('signout')?.fields).toEqual({ revoked: false, traceId: 'trace-1' });
+    expect(logger.find('signout')?.fields).toEqual({ traceId: 'trace-1' });
   });
 });
 

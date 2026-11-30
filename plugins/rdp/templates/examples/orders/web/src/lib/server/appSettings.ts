@@ -11,7 +11,7 @@ import { isObject } from './bff/isObject.ts';
 const DEPLOYED_ENVIRONMENTS = ['HML', 'PRD'];
 
 // The identity provider is kr-identity: `Authority` is its base address (the BFF calls `{Authority}/authorize`,
-// `/oauth/token`, `/oauth/revoke`, `/oauth/end-session`), and this BFF is registered there as the client
+// `/oauth/token`, `/oauth/end-session`), and this BFF is registered there as the client
 // `ClientId`, allowed `Scope` (`openid offline_access` + the API's), with `RedirectUri` and
 // `PostLogoutRedirectUri` registered exactly as written here.
 export type AppSettings = {
@@ -27,8 +27,8 @@ export type AppSettings = {
   // The client secret (confidential client). Only from the environment (IdentityProvider__ClientSecret),
   // never in a committed file; required in HML and PRD. "" locally: a public client (PKCE only).
   readonly idpClientSecret: string;
-  // How long a session and its cookie live, in hours: the developer's choice, shorter than the refresh
-  // token's cap at the identity provider (the BFF can't see that cap).
+  // How long a session and its cookie live, in hours: the identity provider's login length, since its
+  // refresh tokens end with that login (the BFF can't see it: ask the developer).
   readonly sessionLifetimeHours: number;
 };
 

@@ -3,14 +3,16 @@
 // the server, refresh with rotation, sign-out, and the CSRF check. The browser holds only a random
 // session id in an HttpOnly cookie: never a token, not even encrypted.
 // The identity provider is kr-identity (locally, the API's dev identity provider, which answers the same
-// way): `{authority}/authorize`, `/oauth/token`, `/oauth/revoke`, `/oauth/end-session`. This BFF is a
+// way): `{authority}/authorize`, `/oauth/token`, `/oauth/end-session`. This BFF is a
 // registered client: client id + scope on every call, and in HML/PRD a client secret (form field
 // `client_secret`), so only this BFF can redeem a code or send the user's IP header.
 // Sign-in comes back to where the user was (a safe path kept on the server); sign-out ends the provider's
 // login for this app too (end-session with the id_token as hint).
-// The session lives `sessionLifetimeMs` (Session:LifetimeHours, the developer's choice, shorter than the
-// refresh token's cap): it is the cookie's Max-Age, and on the server a timer drops the session at that same
-// moment (the BFF never sees the cookie expire) and revokes its refresh token. Within it, the identity provider decides about the session:
+// The session lives `sessionLifetimeMs` (Session:LifetimeHours, the identity provider's login length, as
+// the refresh tokens end with that login): it is the cookie's Max-Age, and on the server a timer drops the
+// session at that same moment (the BFF never sees the cookie expire). The BFF never revokes: the identity
+// provider revokes the sign-in's refresh tokens when its login ends (logout or expiry).
+// Within it, the identity provider decides about the session:
 // the BFF sends it the user's IP on the code exchange and on every refresh, and a request from another IP
 // than the session's refreshes at once with that IP. Refused → the session ends (ip-changed); the provider down → unavailable, and the old token is
 // never used from the new IP. Without a refresh token there is no one to ask: the token serves until it
@@ -217,7 +219,7 @@ export function createAuth(options: AuthOptions) {
     const { tokens } = result;
     const endsAt = now().getTime() + options.sessionLifetimeMs;
     sessions.set(sessionId, sessionFrom(tokens, tokens.refreshToken, tokens.idToken, clientIp, endsAt));
-    void expireWhenOver(sessionId);
+    expireWhenOver(sessionId);
     cookies.set(SESSION_COOKIE, sessionId, {
       ...sessionCookie,
       maxAge: Math.floor(options.sessionLifetimeMs / 1000)
@@ -256,7 +258,7 @@ export function createAuth(options: AuthOptions) {
     clientIp: string | null,
     traceId: string
   ): Promise<SessionLookup | 'look-again'> {
-    if (await endIfOver(id, traceId)) return { kind: 'none' }; // its timer may not have run yet
+    if (endIfOver(id, traceId)) return { kind: 'none' }; // its timer may not have run yet
     const pending = renewals.get(id);
     if (pending) return (await pending).kind === 'unavailable' ? { kind: 'unavailable' } : 'look-again';
 
@@ -332,27 +334,22 @@ export function createAuth(options: AuthOptions) {
     return { kind: 'renewed', session };
   }
 
-  // Deletes the session and revokes the refresh token at the identity provider, so a copied cookie stops
-  // working too. The user is signed out of this browser either way; a failed revoke only leaves the token
-  // to expire. Returns where the browser goes next: the provider's end-session with the id_token as hint,
-  // so the provider ends this app's login too (else the next sign-in skips the login page); kr keeps one
+  // Deletes the session, so a copied cookie stops working too. No revoke here: the provider's end-session
+  // revokes the sign-in's refresh tokens. Returns where the browser goes next: the provider's end-session
+  // with the id_token as hint, so the provider ends this app's login too (else the next sign-in skips the login page); kr keeps one
   // login per app or SSO group, so other apps stay signed in. No session or no id_token: nothing the
   // provider would end without asking the user, so the BFF's own page.
-  async function signOut(cookies: CookieJar, traceId: string): Promise<string> {
+  function signOut(cookies: CookieJar, traceId: string): string {
     const id = cookies.get(SESSION_COOKIE);
     const stored = id === undefined ? undefined : sessions.get(id);
     cookies.delete(SESSION_COOKIE, { path: sessionCookie.path });
     if (id === undefined || !stored) {
-      logger.info('signout', { revoked: false, traceId });
+      logger.info('signout', { traceId });
       return SIGNED_OUT_PATH;
     }
 
     sessions.delete(id);
-    const revoked = stored.refreshToken === null ? false : await idp.revoke(stored.refreshToken);
-    if (!revoked && stored.refreshToken !== null) {
-      logger.error('idp.unavailable', { during: 'signout', traceId });
-    }
-    logger.info('signout', { userId: userIdOf(stored.accessToken), revoked, traceId });
+    logger.info('signout', { userId: userIdOf(stored.accessToken), traceId });
     return stored.idToken === null ? SIGNED_OUT_PATH : idp.endSessionUrl(stored.idToken);
   }
 
@@ -372,31 +369,22 @@ export function createAuth(options: AuthOptions) {
   }
 
   // Drops the session once its lifetime is over, else checks again when it should be.
-  async function expireWhenOver(id: string): Promise<void> {
+  function expireWhenOver(id: string): void {
     const stored = sessions.get(id);
     if (!stored) return; // signed out or ended already
     const left = stored.endsAt - now().getTime();
-    if (left > 0) options.schedule(left, () => void expireWhenOver(id));
-    else await endIfOver(id, null);
+    if (left > 0) options.schedule(left, () => expireWhenOver(id));
+    else endIfOver(id, null);
   }
 
   // true: the session's lifetime is over (its cookie expired at that same moment), and it is gone now.
-  // Its refresh token is revoked too: otherwise it stays valid at the provider until its cap, and with no
-  // one using it, reuse detection can't catch a stolen copy. Best effort: one try; a failure is logged.
-  async function endIfOver(id: string, traceId: string | null): Promise<boolean> {
+  // No revoke: the identity provider ends the sign-in's refresh tokens with its own login.
+  function endIfOver(id: string, traceId: string | null): boolean {
     const stored = sessions.get(id);
     if (!stored || stored.endsAt > now().getTime()) return false;
     sessions.delete(id);
     const trace = traceId === null ? {} : { traceId };
-    const revoked = stored.refreshToken === null ? false : await idp.revoke(stored.refreshToken);
-    if (!revoked && stored.refreshToken !== null)
-      logger.error('idp.unavailable', { during: 'expiry', ...trace });
-    logger.info('session.expired', {
-      reason: 'lifetime',
-      userId: userIdOf(stored.accessToken),
-      revoked,
-      ...trace
-    });
+    logger.info('session.expired', { reason: 'lifetime', userId: userIdOf(stored.accessToken), ...trace });
     return true;
   }
 
@@ -478,8 +466,7 @@ function isSameOrigin(request: CsrfCheck): boolean {
   return request.secFetchSite === 'same-origin';
 }
 
-// The identity provider's endpoints (kr-identity): `{authority}/authorize`, `/oauth/token`, `/oauth/revoke`,
-// `/oauth/end-session`.
+// The identity provider's endpoints (kr-identity): `{authority}/authorize`, `/oauth/token`, `/oauth/end-session`.
 function identityProvider(
   client: IdentityProviderClient,
   clientIpHeader: string,
@@ -564,14 +551,6 @@ function identityProvider(
         clientIp,
         (status) => status === 400
       );
-    },
-    // RFC 7009: the provider answers 200 even for an unknown token, so anything else is a failure.
-    async revoke(refreshToken: string): Promise<boolean> {
-      const response = await post('/oauth/revoke', {
-        token: refreshToken,
-        token_type_hint: 'refresh_token'
-      });
-      return response?.ok === true;
     },
     // OIDC RP-Initiated Logout 1.0: the browser goes there. The id_token_hint proves this client asked, so
     // the provider ends this app's login without a "Sign out?" page; without it the provider must ask.

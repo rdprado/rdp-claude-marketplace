@@ -1,6 +1,6 @@
 // Example code (RDP orders example): a placeholder. Change it or delete it to fit your project.
 // Narrow integration test of the BFF's auth module: createAuth with Node's fetch against a fake identity
-// provider (kr-identity's paths) on localhost. Checks the token, refresh and revocation requests as they
+// provider (kr-identity's paths) on localhost. Checks the token and refresh requests as they
 // go over HTTP, and the end-session URL built from what the provider answered.
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createAuth } from '#bff/auth.ts';
@@ -28,7 +28,6 @@ beforeEach(() => {
   idp.requests.length = 0;
   let issued = 0;
   idp.answerWith((request) => {
-    if (request.path === '/oauth/revoke') return { status: 200 };
     issued += 1;
     return {
       status: 200,
@@ -108,19 +107,17 @@ describe('auth against a fake identity provider', () => {
     expect(form(1).get('refresh_token')).toBe('refresh-1');
   });
 
-  it('revokes the refresh token at /oauth/revoke on sign-out', async () => {
+  // The BFF never revokes: the provider's end-session revokes the sign-in's refresh tokens.
+  it('signs out without calling the provider, pointing the browser at its end-session', async () => {
     // Arrange
     const { auth } = setup();
     const cookies = await signIn(auth);
 
     // Act
-    const next = await auth.signOut(cookies, 'trace-3');
+    const next = auth.signOut(cookies, 'trace-3');
 
     // Assert
-    expect(idp.requests[1]).toMatchObject({ method: 'POST', path: '/oauth/revoke' });
-    expect(form(1).get('client_id')).toBe(CLIENT_ID);
-    expect(form(1).get('token')).toBe('refresh-1');
-    expect(form(1).get('token_type_hint')).toBe('refresh_token');
+    expect(idp.requests).toHaveLength(1);
     const endSession = new URL(next);
     expect(endSession.origin + endSession.pathname).toBe(`${idp.url}/oauth/end-session`);
     expect(endSession.searchParams.get('client_id')).toBe(CLIENT_ID);
@@ -136,7 +133,7 @@ describe('auth against a fake identity provider', () => {
     await auth.currentSession(cookies, LOGIN_IP, 'trace-2');
 
     // Act
-    const next = await auth.signOut(cookies, 'trace-3');
+    const next = auth.signOut(cookies, 'trace-3');
 
     // Assert
     expect(new URL(next).searchParams.get('id_token_hint')).toBe(accessTokenFor('user-1', 'id2'));
