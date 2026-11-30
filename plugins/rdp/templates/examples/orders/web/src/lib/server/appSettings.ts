@@ -27,8 +27,8 @@ export type AppSettings = {
   // The client secret (confidential client). Only from the environment (IdentityProvider__ClientSecret),
   // never in a committed file; required in HML and PRD. "" locally: a public client (PKCE only).
   readonly idpClientSecret: string;
-  // How long a session and its cookie live, in hours: the identity provider's login length, since its
-  // refresh tokens end with that login (the BFF can't see it: ask the developer).
+  // The most a session and its cookie live, in hours: at least the identity provider's login length, so
+  // the provider's refused refresh ends it first (the BFF can't see that length: ask the developer).
   readonly sessionLifetimeHours: number;
 };
 

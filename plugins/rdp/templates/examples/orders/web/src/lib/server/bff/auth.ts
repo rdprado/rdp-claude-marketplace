@@ -8,13 +8,14 @@
 // `client_secret`), so only this BFF can redeem a code or send the user's IP header.
 // Sign-in comes back to where the user was (a safe path kept on the server); sign-out ends the provider's
 // login for this app too (end-session with the id_token as hint).
-// The session lives `sessionLifetimeMs` (Session:LifetimeHours, the identity provider's login length, as
-// the refresh tokens end with that login): it is the cookie's Max-Age, and on the server a timer drops the
-// session at that same moment (the BFF never sees the cookie expire). The BFF never revokes: the identity
-// provider revokes the sign-in's refresh tokens when its login ends (logout or expiry).
-// Within it, the identity provider decides about the session:
-// the BFF sends it the user's IP on the code exchange and on every refresh, and a request from another IP
-// than the session's refreshes at once with that IP. Refused → the session ends (ip-changed); the provider down → unavailable, and the old token is
+// The session really ends when the identity provider refuses a refresh: its login ended (logout, expiry,
+// revoked). `sessionLifetimeMs` (Session:LifetimeHours) is only an upper limit, at least the provider's
+// login length so the provider ends it first: it is the cookie's Max-Age, and on the server a timer drops
+// the session at that same moment (the BFF never sees the cookie expire). The BFF never revokes: the
+// identity provider revokes the sign-in's refresh tokens when its login ends.
+// Before that, the identity provider also decides per request: the BFF sends it the user's IP on the code
+// exchange and on every refresh, and a request from another IP than the session's refreshes at once with
+// that IP. Refused → the session ends (ip-changed); the provider down → unavailable, and the old token is
 // never used from the new IP. Without a refresh token there is no one to ask: the token serves until it
 // expires, then the user signs in again.
 // No hub here. If the BFF proxied a connection that stays open (a SignalR hub, a WebSocket), the token sent
@@ -104,7 +105,8 @@ export type AuthOptions = {
   // The header that carries the user's IP to the identity provider (IdentityProvider:ClientIpHeader). The
   // provider should trust it only from a confidential client, so only this BFF can set it.
   readonly clientIpHeader: string;
-  // How long a session and its cookie live (Session:LifetimeHours).
+  // The most a session and its cookie live (Session:LifetimeHours); the provider's refused refresh ends
+  // it first.
   readonly sessionLifetimeMs: number;
   readonly fetch: Fetch;
   readonly now: () => Date;
@@ -112,7 +114,7 @@ export type AuthOptions = {
   readonly schedule: Schedule;
   readonly logger: Logger;
   // In memory by default: a restart signs everyone out, and the BFF runs as one instance. Sessions stay
-  // until sign-out, a failed refresh or the end of their lifetime.
+  // until sign-out, a refused refresh or the end of their lifetime.
   readonly sessions?: Map<string, Session>;
 };
 
@@ -336,9 +338,9 @@ export function createAuth(options: AuthOptions) {
 
   // Deletes the session, so a copied cookie stops working too. No revoke here: the provider's end-session
   // revokes the sign-in's refresh tokens. Returns where the browser goes next: the provider's end-session
-  // with the id_token as hint, so the provider ends this app's login too (else the next sign-in skips the login page); kr keeps one
-  // login per app or SSO group, so other apps stay signed in. No session or no id_token: nothing the
-  // provider would end without asking the user, so the BFF's own page.
+  // with the id_token as hint, so the provider ends this app's login too (else the next sign-in skips the
+  // login page); kr keeps one login per app or SSO group, so other apps stay signed in. No session or no
+  // id_token: nothing the provider would end without asking the user, so the BFF's own page.
   function signOut(cookies: CookieJar, traceId: string): string {
     const id = cookies.get(SESSION_COOKIE);
     const stored = id === undefined ? undefined : sessions.get(id);
@@ -466,7 +468,8 @@ function isSameOrigin(request: CsrfCheck): boolean {
   return request.secFetchSite === 'same-origin';
 }
 
-// The identity provider's endpoints (kr-identity): `{authority}/authorize`, `/oauth/token`, `/oauth/end-session`.
+// The identity provider's endpoints (kr-identity):
+// `{authority}/authorize`, `/oauth/token`, `/oauth/end-session`.
 function identityProvider(
   client: IdentityProviderClient,
   clientIpHeader: string,

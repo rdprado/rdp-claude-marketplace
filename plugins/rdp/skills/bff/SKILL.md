@@ -38,9 +38,12 @@ The BFF holds the tokens, so browser JavaScript never sees them (IETF
 
 ## The BFF cookie's lifetime
 
-- Its lifetime is the provider's login length (ask the developer the number; RFC 10017 §6.1.2.2: the
-  cookie lives as long as the refresh token). If the login ends sooner, the provider refuses the next
-  refresh and the session ends there (401, sign in again).
+- **The session really ends when the provider refuses a refresh** (its login ended: logout, expiry,
+  revoked): the BFF drops it then (401, sign in again). The provider decides the login's length, never
+  the BFF.
+- The cookie's lifetime is only an upper limit: at least the provider's login length, so the provider
+  always ends it first (RFC 10017 §6.1.2.2: the cookie lives as long as the refresh token). Ask the
+  developer the number; a login that ends at a time of day (e.g. end of day) → 24 h.
 - The server-side session ends at the same moment as the cookie. The BFF never sees the cookie expire
   (the browser just stops sending it), so that expiry runs on the server, automatically.
 - No revoke when it ends, nor at sign-out: the provider revokes with its login (above).
