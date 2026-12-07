@@ -16,7 +16,8 @@ Follow the `github-issues` skill ("Working an issue" and "Description"):
    SVN: no branch; note the current revision.
 5. Comment `Progress: Starting work, branch <branch>` (git) or `Progress: Starting work, rev <N>`
    (SVN).
-6. Summarize the issue for me, and say which fields are missing (milestone, iteration, description,
-   `needs-description` label).
+6. Say in 2–3 lines what the issue asks. Mention only what blocks the work (an empty
+   description); no remarks on other fields (milestone, iteration, labels, dates).
 7. Description gate: if it is empty, fill it (from a real comment or from my answer, draft,
    approve, write) before any code change. Wait for my answer, or for me to say explicitly to skip it.
+8. Description filled: start the work in the same turn, without asking whether to begin.
