@@ -75,6 +75,11 @@ Before a task, load the matching skills below; skip the ones already loaded in t
 * Never log secrets, tokens, or personal data (email, CPF).
 * Levels: `Info` business events, `Warning` degraded/recoverable, `Error` needs attention.
 
+## SQL scripts for a shared database
+
+* Before writing it, ask which database it runs on (PRD or HML) and name it at the top.
+* Never leave a transaction open waiting for a manual COMMIT: an open one locks the tables and can take PRD down. Use `SET XACT_ABORT ON; BEGIN TRAN; ...; COMMIT;`, and give verification SELECTs as a separate script.
+
 ## Security
 
 * A secret in code or config (API key, connection string, token, password): stop, warn the developer,
