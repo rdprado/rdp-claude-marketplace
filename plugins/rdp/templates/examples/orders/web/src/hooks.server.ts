@@ -43,6 +43,7 @@ function buildBff(): Bff {
       clientSecret: config.idpClientSecret
     },
     redirectUri: config.authRedirectUri,
+    postLogoutRedirectUri: config.postLogoutRedirectUri,
     clientIpHeader: config.clientIpHeader,
     sessionLifetimeMs: config.sessionLifetimeHours * 3_600_000,
     fetch,

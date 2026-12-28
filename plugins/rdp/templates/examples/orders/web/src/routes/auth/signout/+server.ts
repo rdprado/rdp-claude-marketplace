@@ -3,7 +3,9 @@
 import { redirect } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 
-export const POST: RequestHandler = async ({ cookies, locals }) => {
-  await locals.auth.signOut(cookies, locals.trace.traceId);
-  redirect(303, '/signed-out');
+export const POST: RequestHandler = ({ cookies, locals }) => {
+  const next = locals.auth.signOut(cookies, locals.trace.traceId);
+  // External on purpose: the provider's end-session URL is built by the BFF from IdentityProvider:Authority
+  // and PostLogoutRedirectUri, never from the request (or it is the BFF's own /signed-out).
+  redirect(303, next, { external: true });
 };

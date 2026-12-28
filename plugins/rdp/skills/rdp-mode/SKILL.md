@@ -152,6 +152,11 @@ hold rules written nowhere else, so treat the code as part of these rules.
 
 # Then Make it Right
 
+## SQL scripts for a shared database
+
+* Before writing it, ask which database it runs on (PRD or HML) and name it at the top.
+* Never leave a transaction open waiting for a manual COMMIT: an open one locks the tables and can take PRD down. Use `SET XACT_ABORT ON; BEGIN TRAN; ...; COMMIT;`, and give verification SELECTs as a separate script.
+
 ## Fix Root Causes
 
 * Reproduce it.

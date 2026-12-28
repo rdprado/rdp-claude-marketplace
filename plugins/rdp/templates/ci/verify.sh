@@ -474,7 +474,7 @@ require_sonar_config() {
 
   echo "verify: Sonar is not configured. Missing: ${missing[*]}" >&2
   if [[ "${CI:-}" == "true" ]]; then
-    echo "verify: set the missing pipeline variables / runner tools (pipelines skill -> Secrets)." >&2
+    echo "verify: set the missing variables or tools." >&2
   else
     cat >&2 <<'SETUP'
 Set up local Sonar once (full steps: the rdp:sonar skill):

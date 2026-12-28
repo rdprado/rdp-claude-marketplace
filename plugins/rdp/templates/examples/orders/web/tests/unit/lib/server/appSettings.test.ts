@@ -24,6 +24,7 @@ const LOCAL = {
     ClientId: 'orders-example-web',
     Scope: 'openid offline_access orders-example-api',
     RedirectUri: 'http://localhost:5173/auth/callback',
+    PostLogoutRedirectUri: 'http://localhost:5173/signed-out',
     ClientIpHeader: 'X-End-User-IP'
   },
   Session: { LifetimeHours: 168 }
@@ -50,6 +51,7 @@ describe('loadAppSettings', () => {
       idpClientId: 'orders-example-web',
       idpScope: 'openid offline_access orders-example-api',
       authRedirectUri: 'http://localhost:5173/auth/callback',
+      postLogoutRedirectUri: 'http://localhost:5173/signed-out',
       clientIpHeader: 'X-End-User-IP',
       idpClientSecret: '',
       sessionLifetimeHours: 168
@@ -65,6 +67,7 @@ describe('loadAppSettings', () => {
       // Assert
       expect(message).toContain('Api:Url is still a TODO placeholder');
       expect(message).toContain('IdentityProvider:ClientId is still a TODO placeholder');
+      expect(message).toContain('IdentityProvider:PostLogoutRedirectUri is still a TODO placeholder');
       expect(message).toContain('Session:LifetimeHours is still a TODO placeholder');
       expect(message).toContain(
         'IdentityProvider:ClientSecret is missing (set IdentityProvider__ClientSecret)'
@@ -118,6 +121,24 @@ describe('loadAppSettings', () => {
     ).toThrow('IdentityProvider:RedirectUri must be an absolute URL');
   });
 
+  it('refuses a PostLogoutRedirectUri that is not an absolute URL', () => {
+    // Act / Assert
+    expect(() =>
+      loadAppSettings({ IdentityProvider__PostLogoutRedirectUri: '/signed-out' }, fileWith(LOCAL))
+    ).toThrow('IdentityProvider:PostLogoutRedirectUri must be an absolute URL');
+  });
+
+  it('keeps a PostLogoutRedirectUri as written, trailing slash included', () => {
+    // Arrange: the identity provider compares it byte for byte with the registered one
+    const environment = { IdentityProvider__PostLogoutRedirectUri: 'https://app.example/' };
+
+    // Act
+    const settings = loadAppSettings(environment, fileWith(LOCAL));
+
+    // Assert
+    expect(settings.postLogoutRedirectUri).toBe('https://app.example/');
+  });
+
   it('refuses a ClientIpHeader that is not an HTTP header name', () => {
     // Act / Assert
     expect(() =>
@@ -145,7 +166,8 @@ describe('loadAppSettings', () => {
     expect(() => loadAppSettings({}, fileWith({}))).toThrow(
       'Api:Url is missing; IdentityProvider:Authority is missing; IdentityProvider:ClientId is missing; ' +
         'IdentityProvider:Scope is missing; IdentityProvider:RedirectUri is missing; ' +
-        'IdentityProvider:ClientIpHeader is missing; Session:LifetimeHours is missing'
+        'IdentityProvider:PostLogoutRedirectUri is missing; IdentityProvider:ClientIpHeader is missing; ' +
+        'Session:LifetimeHours is missing'
     );
   });
 

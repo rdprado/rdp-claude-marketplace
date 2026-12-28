@@ -15,10 +15,10 @@ This command covers **what and why**: the problem and the expected outcome, neve
    `/rdp:setup-repo`; then go on. If the repo or tag is missing, ask me for it.
 1. Let me describe the idea in my own words (use $ARGUMENTS if given, otherwise ask).
 2. Clarify it in conversation, **a few questions at a time, never a questionnaire**: the problem
-   today, who is affected, why it matters, what "done" looks like, what is out of scope. Follow up on
+   today, who is affected, why it matters, the acceptance criteria, what is out of scope. Follow up on
    vague answers.
-   **"Done" is the most important part of the story: the acceptance criteria come from it.** Ask it
-   plainly and on its own ("How will we know it's finished?"), with no example answer. Then dig until
+   **The acceptance criteria are the most important part of the story.** Ask for them plainly and on
+   their own ("Quais são os critérios de aceite?"), with no example answer. Then dig until
    each criterion is something you can check: the happy path, the errors and edge cases, the
    environment, and who does the final check.
 3. Ground it, in parallel, so you understand the project and a bit of the code:
@@ -70,7 +70,7 @@ This command covers **what and why**: the problem and the expected outcome, neve
    add the issue to the board and set its iteration. Read it back (`gh issue view`), check it matches
    what I approved, and give me the number.
 9. End with: "Story created. Before you implement it, I recommend
-   clearing the context (`/clear`), so the AI works at its peak; the story is on GitHub, nothing is
+   clearing (`/clear`) or compacting (`/compact`) the context, so the AI works at its peak; the story is on GitHub, nothing is
    lost."
 
 INVEST, readiness and duplicates are your calls; `explorer` and `researcher` only find and report.

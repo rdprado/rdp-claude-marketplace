@@ -11,21 +11,24 @@ import { isObject } from './bff/isObject.ts';
 const DEPLOYED_ENVIRONMENTS = ['HML', 'PRD'];
 
 // The identity provider is kr-identity: `Authority` is its base address (the BFF calls `{Authority}/authorize`,
-// `/oauth/token`, `/oauth/revoke`), and this BFF is registered there as the client `ClientId`, allowed `Scope`
-// (`openid offline_access` + the API's).
+// `/oauth/token`, `/oauth/end-session`), and this BFF is registered there as the client
+// `ClientId`, allowed `Scope` (`openid offline_access` + the API's), with `RedirectUri` and
+// `PostLogoutRedirectUri` registered exactly as written here.
 export type AppSettings = {
   readonly apiUrl: string;
   readonly idpAuthority: string;
   readonly idpClientId: string;
   readonly idpScope: string;
   readonly authRedirectUri: string;
+  // Where the provider sends the browser after its end-session (the BFF's /signed-out page).
+  readonly postLogoutRedirectUri: string;
   // The header that carries the user's IP to the identity provider.
   readonly clientIpHeader: string;
   // The client secret (confidential client). Only from the environment (IdentityProvider__ClientSecret),
   // never in a committed file; required in HML and PRD. "" locally: a public client (PKCE only).
   readonly idpClientSecret: string;
-  // How long a session and its cookie live, in hours: the developer's choice, shorter than the refresh
-  // token's cap at the identity provider (the BFF can't see that cap).
+  // The most a session and its cookie live, in hours: at least the identity provider's login length, so
+  // the provider's refused refresh ends it first (the BFF can't see that length: ask the developer).
   readonly sessionLifetimeHours: number;
 };
 
@@ -42,6 +45,7 @@ const KEYS = {
   idpClientId: { section: 'IdentityProvider', name: 'ClientId' },
   idpScope: { section: 'IdentityProvider', name: 'Scope' },
   authRedirectUri: { section: 'IdentityProvider', name: 'RedirectUri' },
+  postLogoutRedirectUri: { section: 'IdentityProvider', name: 'PostLogoutRedirectUri' },
   clientIpHeader: { section: 'IdentityProvider', name: 'ClientIpHeader' },
   idpClientSecret: { section: 'IdentityProvider', name: 'ClientSecret' },
   sessionLifetimeHours: { section: 'Session', name: 'LifetimeHours' }
@@ -79,6 +83,7 @@ export function loadAppSettings(environment: Environment, readConfigFile: ReadCo
     idpClientId: read(KEYS.idpClientId, checkedText),
     idpScope: read(KEYS.idpScope, checkedText),
     authRedirectUri: read(KEYS.authRedirectUri),
+    postLogoutRedirectUri: read(KEYS.postLogoutRedirectUri, checkedExactUrl),
     clientIpHeader: read(KEYS.clientIpHeader, checkedHeaderName),
     idpClientSecret: secret,
     sessionLifetimeHours: Number(read(KEYS.sessionLifetimeHours, checkedHours))
@@ -101,6 +106,12 @@ function deployedEnvironment(environment: Environment): string | undefined {
 function checkedUrl(value: unknown): { value: string } | { problem: string } {
   if (typeof value !== 'string' || value === '') return { problem: 'is missing' };
   return URL.canParse(value) ? { value: value.replace(/\/+$/, '') } : { problem: 'must be an absolute URL' };
+}
+
+// Kept as written: the identity provider compares it byte for byte with the registered one, trailing slash included.
+function checkedExactUrl(value: unknown): { value: string } | { problem: string } {
+  if (typeof value !== 'string' || value === '') return { problem: 'is missing' };
+  return URL.canParse(value) ? { value } : { problem: 'must be an absolute URL' };
 }
 
 // The committed HML and PRD files ship with TODO values for what only the project knows: the BFF refuses

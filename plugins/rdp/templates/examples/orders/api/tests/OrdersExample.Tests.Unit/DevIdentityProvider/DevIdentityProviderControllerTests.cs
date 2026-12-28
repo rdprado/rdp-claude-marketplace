@@ -9,6 +9,7 @@ using Microsoft.Extensions.Time.Testing;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 using OrdersExample.DevIdentityProvider;
+using OrdersExample.Infrastructure.Ids;
 using OrdersExample.DevIdentityProvider.Controllers;
 
 namespace OrdersExample.Tests.Unit.DevIdentityProvider;
@@ -19,6 +20,9 @@ public sealed class DevIdentityProviderControllerTests : IDisposable
     private const string RedirectUri = "http://localhost:5173/auth/callback";
     private const string Issuer = "http://localhost:5180/dev-idp";
     private const string Audience = "orders-example-api";
+    private const string ClientId = "orders-example-web";
+    private const string PostLogoutRedirectUri = "http://localhost:5173/signed-out";
+    private const string OpenIdScope = "openid offline_access orders-example-api";
     // RFC 7636 appendix B: this verifier's S256 challenge is exactly this value.
     private const string Verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     private const string Challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
@@ -34,11 +38,15 @@ public sealed class DevIdentityProviderControllerTests : IDisposable
             Issuer = Issuer,
             Audience = Audience,
             RedirectUris = [RedirectUri],
+            ClientId = ClientId,
+            PostLogoutRedirectUri = PostLogoutRedirectUri,
         });
         _controller = new DevIdentityProviderController(
             new DevAuthorizationCodes(_time),
             new DevRefreshTokens(),
             new DevAccessTokenIssuer(_signingKey, options, _time),
+            new DevIdTokens(_signingKey, options, _time),
+            new GuidIdGenerator(),
             options)
         {
             ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
@@ -249,6 +257,134 @@ public sealed class DevIdentityProviderControllerTests : IDisposable
     }
 
     [Fact]
+    public async Task Token_CodeExchangeWithOpenIdScope_ReturnsIdTokenForTheClientWithSid()
+    {
+        // Arrange
+        var code = SignIn(OpenIdScope);
+
+        // Act
+        var result = _controller.Token("authorization_code", code, RedirectUri, Verifier, null);
+
+        // Assert
+        var tokens = Assert.IsType<DevTokenResponse>(Assert.IsType<OkObjectResult>(result).Value);
+        var idToken = await ValidIdToken(tokens.IdToken);
+        Assert.Equal(DevAccessTokenIssuer.DevUserId, idToken.Subject);
+        Assert.Equal(new DateTime(2026, 1, 15, 12, 0, 0, DateTimeKind.Utc), idToken.IssuedAt);
+        Assert.Equal(new DateTime(2026, 1, 15, 12, 5, 0, DateTimeKind.Utc), idToken.ValidTo);
+        Assert.True(Guid.TryParse(idToken.GetPayloadValue<string>("sid"), out _));
+    }
+
+    [Fact]
+    public void Token_CodeExchangeWithoutOpenIdScope_ReturnsNoIdToken()
+    {
+        // Act
+        var tokens = RedeemTokens("offline_access orders-example-api");
+
+        // Assert
+        Assert.Null(tokens.IdToken);
+    }
+
+    [Fact]
+    public async Task Token_RefreshOfOpenIdSignIn_ReturnsNewIdTokenWithTheSameSid()
+    {
+        // Arrange
+        var first = RedeemTokens(OpenIdScope);
+
+        // Act
+        var rotated = Refresh(first.RefreshToken);
+
+        // Assert
+        var firstSid = (await ValidIdToken(first.IdToken)).GetPayloadValue<string>("sid");
+        var rotatedSid = (await ValidIdToken(rotated.IdToken)).GetPayloadValue<string>("sid");
+        Assert.Equal(firstSid, rotatedSid);
+    }
+
+    [Fact]
+    public async Task EndSession_WithValidHint_RedirectsToPostLogoutUriAndRevokesTheSignIn()
+    {
+        // Arrange: hints made on the fake clock are already expired by the real one, and still count
+        var tokens = RedeemTokens(OpenIdScope);
+
+        // Act
+        var result = await _controller.EndSession(ClientId, tokens.IdToken, PostLogoutRedirectUri);
+
+        // Assert
+        Assert.Equal(PostLogoutRedirectUri, Assert.IsType<RedirectResult>(result).Url);
+        AssertOAuthError("invalid_grant", _controller.Token("refresh_token", null, null, null, tokens.RefreshToken));
+    }
+
+    [Fact]
+    public async Task EndSession_OfOneSignIn_LeavesTheOtherSignInsAlone()
+    {
+        // Arrange
+        var ended = RedeemTokens(OpenIdScope);
+        var other = RedeemTokens(OpenIdScope);
+
+        // Act
+        await _controller.EndSession(ClientId, ended.IdToken, PostLogoutRedirectUri);
+
+        // Assert
+        Assert.IsType<OkObjectResult>(_controller.Token("refresh_token", null, null, null, other.RefreshToken));
+    }
+
+    [Theory]
+    [InlineData("another-client", PostLogoutRedirectUri)]
+    [InlineData(null, PostLogoutRedirectUri)]
+    [InlineData(ClientId, "https://evil.example/signed-out")]
+    [InlineData(ClientId, null)]
+    public async Task EndSession_WithUnregisteredClientOrPostLogoutUri_Returns400(string? clientId, string? postLogoutUri)
+    {
+        // Arrange
+        var tokens = RedeemTokens(OpenIdScope);
+
+        // Act
+        var result = await _controller.EndSession(clientId, tokens.IdToken, postLogoutUri);
+
+        // Assert
+        AssertOAuthError("invalid_request", result);
+    }
+
+    public static TheoryData<string?> BadHints => new()
+    {
+        null,
+        "not-a-jwt",
+        // Signed by another key.
+        new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
+        {
+            Issuer = Issuer,
+            Audience = ClientId,
+            Claims = new Dictionary<string, object> { ["sid"] = Guid.Empty.ToString() },
+            SigningCredentials = new SigningCredentials(
+                new SymmetricSecurityKey(Encoding.UTF8.GetBytes("another-key-that-the-dev-idp-does-not-use")),
+                SecurityAlgorithms.HmacSha256),
+        }),
+    };
+
+    [Theory]
+    [MemberData(nameof(BadHints))]
+    public async Task EndSession_WithoutValidHint_Returns400(string? hint)
+    {
+        // Act
+        var result = await _controller.EndSession(ClientId, hint, PostLogoutRedirectUri);
+
+        // Assert
+        AssertOAuthError("invalid_request", result);
+    }
+
+    [Fact]
+    public async Task EndSession_WithAccessTokenAsHint_Returns400()
+    {
+        // Arrange: signed by the same key, but issued for the API, not this client
+        var tokens = RedeemTokens(OpenIdScope);
+
+        // Act
+        var result = await _controller.EndSession(ClientId, tokens.AccessToken, PostLogoutRedirectUri);
+
+        // Assert
+        AssertOAuthError("invalid_request", result);
+    }
+
+    [Fact]
     public void Token_WithUnknownGrantType_ReturnsUnsupportedGrantType()
     {
         // Act
@@ -271,15 +407,29 @@ public sealed class DevIdentityProviderControllerTests : IDisposable
         Assert.Equal(Challenge, challenge);
     }
 
-    private string SignIn()
+    private string SignIn(string? scope = null)
     {
-        var url = ((RedirectResult)_controller.Authorize(RedirectUri, "s", Challenge, "S256")).Url;
+        var url = ((RedirectResult)_controller.Authorize(RedirectUri, "s", Challenge, "S256", ClientId, scope)).Url;
         return QueryOf(url)["code"].ToString();
     }
 
-    private DevTokenResponse RedeemTokens()
+    private DevTokenResponse RedeemTokens(string? scope = null)
         => (DevTokenResponse)((OkObjectResult)_controller.Token(
-            "authorization_code", SignIn(), RedirectUri, Verifier, null)).Value!;
+            "authorization_code", SignIn(scope), RedirectUri, Verifier, null)).Value!;
+
+    // The fake clock is in the past, so lifetime is checked from the claims, not against now.
+    private async Task<JsonWebToken> ValidIdToken(string? idToken)
+    {
+        var validation = await new JsonWebTokenHandler().ValidateTokenAsync(idToken, new TokenValidationParameters
+        {
+            ValidIssuer = Issuer,
+            ValidAudience = ClientId,
+            IssuerSigningKey = _signingKey.SecurityKey,
+            ValidateLifetime = false,
+        });
+        Assert.True(validation.IsValid);
+        return (JsonWebToken)validation.SecurityToken;
+    }
 
     private DevTokenResponse Refresh(string refreshToken)
         => (DevTokenResponse)((OkObjectResult)_controller.Token(

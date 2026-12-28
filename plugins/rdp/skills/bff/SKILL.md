@@ -23,31 +23,37 @@ The BFF holds the tokens, so browser JavaScript never sees them (IETF
   lives), logout (end-session), account pages.
 - **The app's session** (a front end, a BFF, a native app) is the tokens it received. It has nothing to
   do with the provider's cookie; in a BFF, the BFF cookie points at those tokens.
-- **Login and logout at the provider are not login and logout at the app.** Apps A and B signed in
-  through one provider: logging out of A ends A only; the provider's session and B stay. If A's logout
-  also calls end-session, the provider's session ends and B still works with its own tokens.
+- **Login and logout at the provider are not login and logout at the app.** So the app's sign-out
+  **must also end the provider's session for this app**: end-session with `id_token_hint` (OIDC
+  RP-Initiated Logout), else the next sign-in skips the login. kr keeps one login per app or SSO group,
+  so apps B, C stay signed in. Without a valid hint the provider asks "Sign out?": keep the id_token.
+- **The provider's login is the master.** When it ends (logout or expiry), the provider revokes the
+  refresh tokens of that login (`sid`), so every app signed in with it is out at its next refresh (an
+  access token already issued lasts until it expires). **The BFF never revokes** (RFC 10017 §6.3.2.3:
+  link the refresh token's lifetime to the user's session at the provider).
 - **An access token has no tie to the provider's cookie**, with or without `offline_access`.
-- **`offline_access` is for getting tokens without being logged in at the provider anymore.** With it,
-  the client also gets a refresh token; a refresh never looks at the provider's cookie. It works until
-  the refresh token's cap or until it is revoked.
+- **`offline_access` asks for refresh tokens that outlive the provider's login**, for apps that work
+  while the user is away. A web app wants the opposite: refresh tokens that end with the login, as above.
+  kr issues a refresh token only with `offline_access` in the scope, so the BFF still asks for it.
 
 ## The BFF cookie's lifetime
 
-- Its lifetime is the BFF's choice (ask the developer the number, e.g. 1 week). Pick it shorter than the
-  refresh token's cap; the BFF doesn't check it (no config for that cap). If it is longer, the provider
-  refuses the refresh at its cap and the session ends there (401, sign in again).
+- **The session really ends when the provider refuses a refresh** (its login ended: logout, expiry,
+  revoked): the BFF drops it then (401, sign in again). The provider decides the login's length, never
+  the BFF.
+- The cookie's lifetime is only an upper limit: at least the provider's login length, so the provider
+  always ends it first (RFC 10017 §6.1.2.2: the cookie lives as long as the refresh token). Ask the
+  developer the number; a login that ends at a time of day (e.g. end of day) → 24 h.
 - The server-side session ends at the same moment as the cookie. The BFF never sees the cookie expire
   (the browser just stops sending it), so that expiry runs on the server, automatically.
-- **Revoke the refresh token** at the provider's revocation endpoint (RFC 7009) on logout and when the
-  session expires. Otherwise it stays valid at the provider until its cap, and once the BFF stops using
-  it, reuse detection can't catch a stolen copy. Best effort: one try, no retry; a failure logs
-  `idp.unavailable`.
+- No revoke when it ends, nor at sign-out: the provider revokes with its login (above).
 
 The identity provider is kr-identity (orders example: `auth.ts`, `appSettings.ts`):
 
 - Config `IdentityProvider`: `Authority`, `ClientId`, `Scope` (`openid offline_access` + the API's),
-  `RedirectUri`, `ClientIpHeader`. Ask for the addresses, the client id and the scope.
-- Endpoints: `{Authority}/authorize`, `/oauth/token`, `/oauth/revoke`.
+  `RedirectUri`, `PostLogoutRedirectUri`, `ClientIpHeader`. Ask for the addresses, the client id and
+  the scope.
+- Endpoints: `{Authority}/authorize`, `/oauth/token`, `/oauth/end-session`.
 - Confidential client in HML/PRD: the secret only from the environment (`IdentityProvider__ClientSecret`),
   sent as the form field `client_secret`, never in a committed file. Locally a public client against the
   API's dev identity provider, which answers on the same paths.
@@ -97,7 +103,9 @@ clock and logger).
 ### What the modules do (no framework imports)
 
 - Sign-in: exchanges the code with the identity provider, stores the tokens, sets the session id cookie
-  with its lifetime (above).
+  with its lifetime (above). `/auth/signin?returnUrl=` comes back there: kept in the server-side attempt
+  (never a cookie or the state), only a safe path (one leading `/`, not `//`, printable ASCII, no `\`),
+  else `/`.
 - Refresh: renews the access token when it expires (the refresh token rotates). Requests that arrive
   together share one renewal. When the identity provider refuses the refresh (expired, revoked, a rotated token used again),
   drop the session.
@@ -111,7 +119,8 @@ clock and logger).
 - An open connection proxied (SignalR hub, WebSocket): its token was sent when it opened, so after each
   refresh the BFF sends the new token to the upstream for that connection. The BFF never closes it; the
   upstream decides.
-- Sign-out: revokes the refresh token at the identity provider, deletes the session, clears the cookie.
+- Sign-out: deletes the session, clears the cookie (no revoke: the provider's end-session does it),
+  then 303 to end-session with `id_token_hint`, `post_logout_redirect_uri` and `client_id`.
 - Session expiry: as in "The BFF cookie's lifetime" above.
 - Proxy: forwards `/api/*` to the API with `Authorization: Bearer`.
 
@@ -136,21 +145,25 @@ Unit tests, passing fake `fetch`, clock and logger:
 
 - **Sign-in:** valid code → session id cookie with HttpOnly + Secure + SameSite and its Max-Age, tokens
   stored; invalid code → no cookie.
-- **Session expiry:** at the end of its lifetime the session is gone and its refresh token revoked, with
-  no request needed; a failed revoke is logged and the session is gone anyway.
+- **Session expiry:** at the end of its lifetime the session is gone, with no request needed; the provider
+  is not called.
 - **Refresh:**
   - Expired access → renews; the stored tokens rotate, the cookie keeps the same id.
   - Refresh refused (400) → session deleted, cookie cleared, 401; any other error → 503, session kept.
   - Two concurrent requests → only one renewal.
   - Another IP → refreshes at once with that IP; refused → 401 `ip-changed`; provider down → 503.
   - No refresh token → the token serves until it expires, then no session; the provider is never called.
-- **Logout:** revokes at the identity provider, deletes the session and clears the cookie.
+- **Logout:** deletes the session and clears the cookie without calling the provider, then sends the
+  browser to end-session with the three params encoded; no session or no id_token → the BFF's own page.
+- **Sign-in return:** `returnUrl` kept and returned to on success; unsafe ones (`//evil.com`, `/\evil.com`,
+  `https://x`, spaces, non-ASCII) → `/`.
 - **Proxy:**
   - Adds the Bearer token; drops the `Cookie` header before calling the API.
   - Passes status and body through unchanged.
   - Only `/api/*` gets through.
 - **Security:**
-  - No token in any response body, header or cookie to the browser.
+  - No token in any response body, header or cookie to the browser, except the id_token in the
+    end-session redirect (the spec's `id_token_hint`).
   - A mutating request from another origin is refused (CSRF).
 
 Integration (`tests/integration/`): narrow, each module against a fake HTTP server (`auth` → identity
@@ -194,8 +207,8 @@ end up) yet: pick it per project, with the team; the tool names below are exampl
 |---|---|
 | `signin.ok` / `signin.failed` (reason: `invalid_code`, `expired`, `idp_down`) | Info / Warning |
 | `refresh.ok` / `refresh.failed` (reason: `revoked`, `ip_refused`, `idp_down`) | Info / Warning |
-| `session.expired` (its lifetime ended, and whether the revoke worked; or no refresh token and the access token expired) | Info |
-| `signout` (and whether the revoke worked) | Info |
+| `session.expired` (its lifetime ended; or no refresh token and the access token expired) | Info |
+| `signout` | Info |
 | `csrf.rejected` | Warning |
 
 **3. Failures:** `proxy.failed` (API down or timeout, with `upstreamMs`), `idp.unavailable`

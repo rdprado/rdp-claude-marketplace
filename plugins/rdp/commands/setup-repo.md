@@ -202,4 +202,4 @@ Set up this project with the RDP AI standards.
 8. Finish ready for a context clear: everything decided in this conversation
    must already be in the files (nothing left only in chat). End with:
    "Setup done. If you're going to start working on the project now, I
-   recommend clearing the context first (`/clear`), so the AI works at its peak."
+   recommend clearing (`/clear`) or compacting (`/compact`) the context first, so the AI works at its peak."

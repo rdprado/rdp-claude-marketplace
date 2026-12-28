@@ -10,6 +10,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 // The configuration is the committed config/appsettings.json, with the URLs overridden through
 // environment variables (Api__Url, ...) once the fakes below listen; the BFF reads it on the first request.
 const REDIRECT_URI = 'http://app.test/auth/callback';
+const POST_LOGOUT_URI = 'http://app.test/signed-out';
 
 const { handle, handleError } = await import('../../../src/hooks.server.ts');
 const signinRoute = await import('../../../src/routes/auth/signin/+server.ts');
@@ -22,8 +23,11 @@ const USER_ID = '6f1c1d5e-2b7a-4c3e-9f4e-0d6a2b9c8e11';
 const START = new Date('2026-10-28T12:00:00Z');
 
 // ---------- Fake identity provider: codes, rotating refresh tokens, reuse revokes the sign-in ----------
+// Like kr-identity with `openid` in the scope: each token answer has an id_token, and end-session checks
+// the hint (this client, a known id_token) and redirects.
 
 const issuedTokens: string[] = [];
+const idTokens = new Set<string>();
 const refreshTokens = new Map<string, 'active' | 'rotated' | 'revoked'>();
 const revokeCalls: string[] = [];
 let tokenCounter = 0;
@@ -33,12 +37,25 @@ function issueTokens() {
   const part = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
   const accessToken = `${part({ alg: 'RS256' })}.${part({ sub: USER_ID, n: tokenCounter })}.sig${tokenCounter}`;
   const refreshToken = `refresh-${tokenCounter}-opaque`;
-  issuedTokens.push(accessToken, refreshToken);
+  const idToken = `${part({ alg: 'RS256' })}.${part({ sub: USER_ID, aud: 'orders-example-web', n: tokenCounter })}.id${tokenCounter}`;
+  issuedTokens.push(accessToken, refreshToken, idToken);
+  idTokens.add(idToken);
   refreshTokens.set(refreshToken, 'active');
-  return { access_token: accessToken, refresh_token: refreshToken, expires_in: 300 };
+  return { access_token: accessToken, refresh_token: refreshToken, id_token: idToken, expires_in: 300 };
 }
 
-function identityProvider(form: URLSearchParams, path: string): { status: number; body: object } {
+type FakeAnswer = { status: number; body: object; location?: string };
+
+function identityProvider(form: URLSearchParams, path: string): FakeAnswer {
+  if (path === '/dev-idp/oauth/end-session') {
+    const known =
+      form.get('client_id') === 'orders-example-web' &&
+      idTokens.has(form.get('id_token_hint') ?? '') &&
+      form.get('post_logout_redirect_uri') === POST_LOGOUT_URI;
+    return known
+      ? { status: 302, body: {}, location: POST_LOGOUT_URI }
+      : { status: 400, body: { error: 'invalid_request' } };
+  }
   if (path === '/dev-idp/oauth/revoke') {
     revokeCalls.push(form.get('token') ?? '');
     refreshTokens.set(form.get('token') ?? '', 'revoked');
@@ -64,7 +81,7 @@ function identityProvider(form: URLSearchParams, path: string): { status: number
 
 const apiCalls: { method: string; url: string; headers: IncomingMessage['headers'] }[] = [];
 
-function api(request: IncomingMessage): { status: number; body: object } {
+function api(request: IncomingMessage): FakeAnswer {
   apiCalls.push({ method: request.method ?? '', url: request.url ?? '', headers: request.headers });
   if (request.method === 'GET') return { status: 200, body: [] };
   return { status: 409, body: { error: { code: 'client-order-id-reused' } } };
@@ -76,19 +93,20 @@ beforeAll(async () => {
   upstream = createServer(async (request: IncomingMessage, response: ServerResponse) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk as Buffer);
-    const path = new URL(request.url ?? '/', 'http://x').pathname;
-    const answer = path.startsWith('/dev-idp/')
-      ? identityProvider(new URLSearchParams(Buffer.concat(chunks).toString()), path)
-      : api(request);
-    response
-      .writeHead(answer.status, { 'content-type': 'application/json' })
-      .end(JSON.stringify(answer.body));
+    const url = new URL(request.url ?? '/', 'http://x');
+    const form =
+      request.method === 'GET' ? url.searchParams : new URLSearchParams(Buffer.concat(chunks).toString());
+    const answer = url.pathname.startsWith('/dev-idp/') ? identityProvider(form, url.pathname) : api(request);
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (answer.location) headers.location = answer.location;
+    response.writeHead(answer.status, headers).end(JSON.stringify(answer.body));
   });
   await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
   vi.stubEnv('Api__Url', base);
   vi.stubEnv('IdentityProvider__Authority', `${base}/dev-idp`);
   vi.stubEnv('IdentityProvider__RedirectUri', REDIRECT_URI);
+  vi.stubEnv('IdentityProvider__PostLogoutRedirectUri', POST_LOGOUT_URI);
 });
 
 afterAll(async () => {
@@ -337,11 +355,31 @@ describe('BFF entry', () => {
     expect(apiCalls.length).toBe(callsBefore);
   });
 
-  it('signs out: revokes the refresh token and clears the session cookie; a copy of the cookie stops working', async () => {
+  it('comes back after sign-in to the path the user was on', async () => {
+    // Arrange
+    const browser = new Browser();
+    const start = await browser.send(
+      'GET',
+      `/auth/signin?returnUrl=${encodeURIComponent('/orders?tab=open')}`
+    );
+    const state = new URL(start.response.headers.get('location') ?? '').searchParams.get('state');
+
+    // Act
+    const callback = await browser.send('GET', `/auth/callback?code=good-code&state=${state}`);
+
+    // Assert
+    expect(callback.response.status).toBe(303);
+    expect(callback.response.headers.get('location')).toBe('/orders?tab=open');
+    expect(browser.jar.has('bff_session')).toBe(true);
+  });
+
+  // The BFF never revokes: the provider's end-session revokes the sign-in's refresh tokens.
+  it('signs out: clears the session cookie without revoking; a copy of the cookie stops working', async () => {
     // Arrange
     const browser = await signedInBrowser();
     const copy = new Browser();
     browser.jar.forEach((value, name) => copy.jar.set(name, value));
+    const revokesBefore = revokeCalls.length;
     clearLogs();
 
     // Act
@@ -350,11 +388,34 @@ describe('BFF entry', () => {
 
     // Assert
     expect(sent.response.status).toBe(303);
-    expect(sent.response.headers.get('location')).toBe('/signed-out');
     expect(browser.jar.has('bff_session')).toBe(false);
-    expect(revokeCalls.at(-1)).toMatch(/^refresh-\d+-opaque$/);
-    expect(logged('signout')).toEqual([expect.objectContaining({ revoked: true, userId: USER_ID })]);
+    expect(revokeCalls.length).toBe(revokesBefore);
+    expect(logged('signout')).toEqual([expect.objectContaining({ userId: USER_ID })]);
+    expect(logged('signout')[0]).not.toHaveProperty('revoked');
     expect(copied.response.status).toBe(401);
+  });
+
+  it('signs out at the provider too: the browser goes to its end-session, which sends it back to /signed-out', async () => {
+    // Arrange
+    const browser = await signedInBrowser();
+    clearLogs();
+
+    // Act
+    const sent = await browser.send('POST', '/auth/signout', { origin: APP });
+    const endSession = sent.response.headers.get('location') ?? '';
+    const atProvider = await fetch(endSession, { redirect: 'manual' });
+
+    // Assert
+    const url = new URL(endSession);
+    expect(url.pathname).toBe('/dev-idp/oauth/end-session');
+    expect(url.searchParams.get('client_id')).toBe('orders-example-web');
+    expect(url.searchParams.get('post_logout_redirect_uri')).toBe(POST_LOGOUT_URI);
+    expect(atProvider.status).toBe(302);
+    expect(atProvider.headers.get('location')).toBe(POST_LOGOUT_URI);
+    const hint = url.searchParams.get('id_token_hint') ?? '';
+    expect(hint).not.toBe('');
+    expect(logLines.join('\n')).not.toContain(hint);
+    expect([...browser.jar.values()].join(' ')).not.toContain(hint);
   });
 
   it('logs signin.failed and sets no session when the code is rejected', async () => {

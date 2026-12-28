@@ -38,8 +38,8 @@ this project (GitHub repo, docs folder) are in the `## GitHub mapping` table of 
   add another test item), and add a `Decision:` comment saying why.
 - Don't start implementing an issue with an empty description. If the developer doesn't
   answer, wait; continue only if they explicitly say to.
-- Fields that can't be inferred (priority, milestone): say they are missing, don't leave them
-  silently blank.
+- Fields that can't be inferred (priority, milestone): ask for them when creating an issue. On an existing
+  issue, don't comment on them: only an empty description blocks the work.
 
 ### Creating issues
 
